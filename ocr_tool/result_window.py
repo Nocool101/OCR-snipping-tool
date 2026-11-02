@@ -1,6 +1,7 @@
 from functools import partial
+import time
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -76,6 +77,13 @@ class ResultWindow(QWidget):
         self._retry.setVisible(False)
         self._retry.clicked.connect(self.retry)
         self._last_attempt = None
+
+        # 识别要等模型先思考再吐字，耗时可能好几秒。把已用时长显示出来，
+        # 用户能看出程序还在干活，而不是以为卡死了。
+        self._started_at = 0.0
+        self._elapsed = QTimer(self)
+        self._elapsed.setInterval(100)
+        self._elapsed.timeout.connect(self._show_elapsed)
 
         self._question = QLineEdit()
         self._question.setPlaceholderText("在这里输入你的问题，回车发送")
@@ -191,12 +199,22 @@ class ResultWindow(QWidget):
         worker.start()
 
     def _begin(self) -> None:
+        self._started_at = time.perf_counter()
         self._status.setText(f"{self._activity}中…")
         self._retry.setVisible(False)
         self._retry.setEnabled(False)
         self._set_busy(True)
+        self._elapsed.start()
+
+    def _show_elapsed(self) -> None:
+        """把已用时长显示在状态栏上——等待过程本身是可见的。"""
+        if self._started_at <= 0:
+            return
+        seconds = time.perf_counter() - self._started_at
+        self._status.setText(f"{self._activity}中… {seconds:.1f}s")
 
     def _end(self) -> None:
+        self._elapsed.stop()
         self._status.setText(f"{self._activity}完成")
         self._set_busy(False)
 
@@ -233,6 +251,7 @@ class ResultWindow(QWidget):
         self._end()
 
     def _fail(self, message: str) -> None:
+        self._elapsed.stop()
         if self._filling_text:
             self._filling_text = False
             self._editor.setReadOnly(False)

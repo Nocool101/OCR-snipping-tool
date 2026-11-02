@@ -67,7 +67,9 @@ class _FakeModelServer(BaseHTTPRequestHandler):
             for index, line in enumerate(lines):
                 self.wfile.write((line + "\n").encode("utf-8"))
                 self.wfile.flush()
-                if index == 0 and type(self).stall_after_first_line:
+                if index == 0 and type(self).stall_after_first_line and (
+                    type(self).stall_every_request or type(self).requests == 1
+                ):
                     time.sleep(type(self).stall_after_first_line)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -405,6 +407,92 @@ def test_a_stall_after_output_is_not_retried(base_url):
 
     assert chunks == ["你"], "已经吐出的内容应仍然可见"
     assert _FakeModelServer.requests == 1, "吐字之后再卡住不应重试（会重复输出）"
+
+
+def test_an_empty_response_is_reported_as_an_error(base_url):
+    """请求成功却一个字都没吐时必须报错，不能静默返回空。"""
+    _FakeModelServer.sse_lines = ["data: [DONE]"]
+    client = OpenAICompatClient(
+        base_url=base_url, api_key="sk", model="m", attempts=1
+    )
+
+    chunks = []
+    with pytest.raises(ModelResponseError) as raised:
+        for chunk in client.stream("提取文字"):
+            chunks.append(chunk)
+
+    assert chunks == []
+    assert "空" in str(raised.value)
+
+
+def test_a_server_that_hoards_events_switches_to_a_fresh_connection(base_url):
+    """服务端「攒着不发」时应及早换一条连接，而不是干等。
+
+    实测坏节点会把事件攒成 16~28 秒一批；换到快节点后同样的请求 2 秒完成。
+    """
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"role":"assistant"}}]}',
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        "data: [DONE]",
+    ]
+    _FakeModelServer.stall_after_first_line = 0.5
+    client = OpenAICompatClient(
+        base_url=base_url,
+        api_key="sk",
+        model="m",
+        timeout=30.0,
+        first_token_timeout=0.1,
+        attempts=3,
+        retry_delay=0.01,
+    )
+
+    assert list(client.stream("提取文字")) == ["好"]
+    assert _FakeModelServer.requests == 2, "首个文字卡住应换一次连接重试"
+
+
+def test_a_request_that_dribbles_forever_is_cut_off(base_url):
+    """事件一直来、却迟迟不出字的情形必须截断——socket 超时管不住这种。
+
+    每次读取的间隔都没超过 socket 超时，所以只有总时长闸能兜住它。
+    """
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"role":"assistant"}}]}',
+        'data: {"choices":[{"delta":{"content":"你"}}]}',
+        "data: [DONE]",
+    ]
+    _FakeModelServer.stall_after_first_line = 0.2
+    client = OpenAICompatClient(
+        base_url=base_url,
+        api_key="sk",
+        model="m",
+        timeout=30.0,
+        first_token_timeout=5.0,
+        total_timeout=0.05,
+        attempts=1,
+    )
+
+    with pytest.raises(ModelTimeout):
+        list(client.stream("提取文字"))
+
+
+def test_the_total_cap_stops_guiding_once_text_has_started(base_url):
+    """已经在吐字之后就不再受总时长闸约束——慢总比半截加报错强。"""
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"content":"你"}}]}',
+        "data: [DONE]",
+    ]
+    _FakeModelServer.stall_after_first_line = 0.2
+    client = OpenAICompatClient(
+        base_url=base_url,
+        api_key="sk",
+        model="m",
+        timeout=30.0,
+        first_token_timeout=5.0,
+        total_timeout=0.05,
+        attempts=1,
+    )
+
+    assert list(client.stream("提取文字")) == ["你"]
 
 
 def test_first_token_timeout_leaves_long_output_alone(base_url):

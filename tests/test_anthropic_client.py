@@ -9,6 +9,7 @@ from ocr_tool.model_client import (
     PROTOCOL_OPENAI,
     AnthropicClient,
     ModelAuthError,
+    ModelResponseError,
     ModelTruncated,
     OpenAICompatClient,
     anthropic_messages_url,
@@ -20,10 +21,13 @@ from ocr_tool.model_client import (
 
 class _FakeModelServer(BaseHTTPRequestHandler):
     status = 200
+    statuses = None
     sse_lines = []
     received = None
+    requests = 0
 
     def do_POST(self):
+        type(self).requests += 1
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length)
         type(self).received = {
@@ -34,6 +38,19 @@ class _FakeModelServer(BaseHTTPRequestHandler):
             "user_agent": self.headers.get("User-Agent"),
             "body": json.loads(raw.decode("utf-8")),
         }
+        status = type(self).status
+        if type(self).statuses:
+            status = type(self).statuses.pop(0)
+        if status != 200:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"type":"error","error":{"type":"invalid_request_error",'
+                b'"message":"thinking is not supported"}}'
+            )
+            self.wfile.flush()
+            return
         self.send_response(type(self).status)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -57,8 +74,10 @@ def _no_proxy(monkeypatch):
 @pytest.fixture
 def fake_server():
     _FakeModelServer.status = 200
+    _FakeModelServer.statuses = None
     _FakeModelServer.sse_lines = []
     _FakeModelServer.received = None
+    _FakeModelServer.requests = 0
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeModelServer)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -83,6 +102,36 @@ def _sse(*lines):
         out.append(f"data: {payload}")
         out.append("")
     return out
+
+
+def _sse_with_text(text="好"):
+    """一段正常回答：先给一个 text_delta，再收尾。"""
+    return _sse(
+        (
+            "content_block_delta",
+            '{"type":"content_block_delta","index":0,'
+            f'"delta":{{"type":"text_delta","text":"{text}"}}}}',
+        ),
+        ("message_stop", '{"type":"message_stop"}'),
+    )
+
+
+def _sse_thinking_only():
+    """只回思考、没有任何正式回答——模型的思考吃光输出预算时长这样。"""
+    return _sse(
+        (
+            "content_block_start",
+            '{"type":"content_block_start","index":0,'
+            '"content_block":{"type":"thinking","thinking":""}}',
+        ),
+        (
+            "content_block_delta",
+            '{"type":"content_block_delta","index":0,'
+            '"delta":{"type":"thinking_delta","thinking":"让我看看图里有什么"}}',
+        ),
+        ("content_block_stop", '{"type":"content_block_stop","index":0}'),
+        ("message_stop", '{"type":"message_stop"}'),
+    )
 
 
 # --- 协议选型 -----------------------------------------------------------
@@ -143,9 +192,7 @@ def test_messages_url_tolerates_the_usual_spellings():
 
 
 def test_sends_the_anthropic_request_shape(base_url):
-    _FakeModelServer.sse_lines = _sse(
-        ("message_stop", '{"type":"message_stop"}'),
-    )
+    _FakeModelServer.sse_lines = _sse_with_text()
     client = AnthropicClient(base_url=base_url, api_key="sk-test", model="vision-model")
 
     list(client.stream("提取文字"))
@@ -162,9 +209,7 @@ def test_sends_the_anthropic_request_shape(base_url):
 
 
 def test_sends_the_image_as_a_base64_source_block(base_url):
-    _FakeModelServer.sse_lines = _sse(
-        ("message_stop", '{"type":"message_stop"}'),
-    )
+    _FakeModelServer.sse_lines = _sse_with_text()
     client = AnthropicClient(base_url=base_url, api_key="sk-test", model="m")
 
     list(client.stream("识别这张图", image=b"\x89PNG\r\n\x1a\nfake"))
@@ -177,9 +222,7 @@ def test_sends_the_image_as_a_base64_source_block(base_url):
 
 
 def test_jpeg_image_is_labelled_as_jpeg(base_url):
-    _FakeModelServer.sse_lines = _sse(
-        ("message_stop", '{"type":"message_stop"}'),
-    )
+    _FakeModelServer.sse_lines = _sse_with_text()
     client = AnthropicClient(base_url=base_url, api_key="sk-test", model="m")
 
     list(client.stream("识别这张图", image=b"\xff\xd8\xff\xe0fake"))
@@ -272,3 +315,83 @@ def test_a_404_points_at_the_address(base_url):
         list(client.stream("提取文字"))
 
     assert "接口地址" in str(raised.value), "404 时应提示检查接口地址"
+
+
+# --- 思考预算 ------------------------------------------------------------
+
+
+def test_sends_a_thinking_budget(base_url):
+    """这类模型强制 adaptive thinking、关不掉，给个小预算才能少等几秒。"""
+    _FakeModelServer.sse_lines = _sse_with_text()
+    client = AnthropicClient(base_url=base_url, api_key="sk-test", model="m")
+
+    list(client.stream("提取文字"))
+
+    thinking = _FakeModelServer.received["body"].get("thinking")
+    assert thinking is not None, "请求应带上 thinking 预算"
+    assert thinking["budget_tokens"] > 0
+    assert thinking["type"] == "enabled"
+
+
+def test_the_thinking_budget_can_be_switched_off(base_url):
+    _FakeModelServer.sse_lines = _sse_with_text()
+    client = AnthropicClient(
+        base_url=base_url, api_key="sk-test", model="m", thinking_budget=0
+    )
+
+    list(client.stream("提取文字"))
+
+    assert "thinking" not in _FakeModelServer.received["body"]
+
+
+def test_degrades_and_retries_when_the_endpoint_rejects_thinking(base_url):
+    """端点不认 thinking 参数时，去掉它再试一次，而不是直接把错误甩给用户。"""
+    _FakeModelServer.statuses = [400, 200]
+    _FakeModelServer.sse_lines = _sse_with_text("好")
+    client = AnthropicClient(
+        base_url=base_url, api_key="sk-test", model="m", retry_delay=0.01
+    )
+
+    chunks = list(client.stream("提取文字"))
+
+    assert chunks == ["好"]
+    assert _FakeModelServer.requests == 2
+    assert "thinking" not in _FakeModelServer.received["body"], "重试时不该再带 thinking"
+
+
+# --- 空结果：不能静默返回 ------------------------------------------------
+
+
+def test_a_thinking_only_response_is_reported_as_an_error(base_url):
+    """模型只回思考、没吐出正式回答时，必须报错而不是静默返回空。
+
+    静默返回空会被界面当成「识别完成」加一个空白框，用户完全看不出出了什么事。
+    """
+    _FakeModelServer.sse_lines = _sse_thinking_only()
+    client = AnthropicClient(
+        base_url=base_url, api_key="sk-test", model="m", attempts=1
+    )
+
+    chunks = []
+    with pytest.raises(ModelResponseError) as raised:
+        for chunk in client.stream("提取文字"):
+            chunks.append(chunk)
+
+    assert chunks == [], "本来就没有正式回答"
+    assert "空" in str(raised.value)
+
+
+def test_an_empty_response_is_retried_once_before_failing(base_url):
+    _FakeModelServer.sse_lines = _sse_thinking_only()
+    client = AnthropicClient(
+        base_url=base_url,
+        api_key="sk-test",
+        model="m",
+        attempts=3,
+        retry_delay=0.01,
+    )
+
+    with pytest.raises(ModelResponseError):
+        list(client.stream("提取文字"))
+
+    assert _FakeModelServer.requests == 2, "空结果只重试一次，不跟着 attempts 反复重试"

@@ -12,12 +12,35 @@ USER_AGENT = "screenshot-ocr/0.1 (multimodal client)"
 
 DEFAULT_ATTEMPTS = 3
 DEFAULT_RETRY_DELAY = 0.4
-DEFAULT_FIRST_TOKEN_TIMEOUT = 20.0
+# 首个文字之前的 socket 超时。服务端有时会「攒着不发」——实测坏节点会把事件
+# 攒成 16~28 秒一批；这个期限要短于那个间隔，才能及早发现并换一条连接。
+# 正常节点首个文字在 1.5~9.3 秒之间，12 秒留得住余量。
+DEFAULT_FIRST_TOKEN_TIMEOUT = 12.0
+# 单次请求「开始出字」前的总时长上限。socket 超时只管「两次读取之间隔多久」，
+# 管不住「事件一直来、但迟迟不出字」的情形——所以再加一道总时长闸。
+# 实测正常节点首个文字在 1.0~10.8 秒之间，30 秒留得住三倍余量；超过就换一条
+# 连接重来。已经吐出字之后就不再受它约束：慢总比半截加报错强。
+DEFAULT_TOTAL_TIMEOUT = 30.0
 
 # Anthropic 协议要求每次请求带 max_tokens；给足额度，免得模型的思考块把回答挤没。
-DEFAULT_MAX_TOKENS = 4096
+# 实测 M3.1-Flash 识别一张普通截图，思考量在 105–1143 tokens 之间浮动（该模型强制
+# adaptive thinking，关不掉）。预算一旦被思考吃光，模型会带着 stop_reason=max_tokens
+# 返回**一个字都没有**——4096 只够"通常"，这里留足十几倍余量。
+DEFAULT_MAX_TOKENS = 16384
+
+# Anthropic 协议里限制「思考」预算的参数。M3.1-Flash 强制 adaptive thinking、
+# 关不掉：不带预算时，识别一张普通截图的思考量在 105–1447 tokens，识别要多等
+# 好几秒；给出较小的预算后模型对简单截图几乎不思考，耗时从 ~10s 降到 ~1s。
+DEFAULT_THINKING_BUDGET = 512
 
 ANTHROPIC_VERSION = "2023-06-01"
+
+# 请求成功却没有输出时给用户的提示——不能静默返回空，那会被界面当成「识别完成」。
+EMPTY_RESULT_MESSAGE = "模型返回了空内容，没有输出任何文字，请重试"
+
+# 某些 Anthropic 兼容端点不认 thinking 参数。记住这些地址，之后直接不带它发，
+# 免得每次请求都先吃一发 400 再降级重试。
+_UNSUPPORTED_THINKING: set[str] = set()
 
 PROTOCOL_OPENAI = "openai"
 PROTOCOL_ANTHROPIC = "anthropic"
@@ -92,6 +115,7 @@ class _StreamingClient:
         retry_delay: float = DEFAULT_RETRY_DELAY,
         first_token_timeout: float = DEFAULT_FIRST_TOKEN_TIMEOUT,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        total_timeout: float = DEFAULT_TOTAL_TIMEOUT,
     ):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
@@ -102,16 +126,29 @@ class _StreamingClient:
         self._retry_delay = max(0.0, retry_delay)
         self._first_token_timeout = max(0.0, first_token_timeout)
         self._max_tokens = max(1, max_tokens)
+        self._total_timeout = max(0.0, total_timeout)
 
-    # --- 由子类实现的两处协议差异 ---
+    # --- 由子类实现的三处协议差异 ---
 
     def _build_request(
         self, instruction: str, image: bytes | None
     ) -> urllib.request.Request:
         raise NotImplementedError
 
-    def _parse_events(self, response) -> Iterator[str]:
+    def _parse_events(self, response) -> Iterator[dict]:
+        """产出 SSE 里的每个事件（已解成 dict）。"""
         raise NotImplementedError
+
+    def _extract_text(self, event: dict) -> str:
+        """从事件里取出属于「回答」的增量文字；没有就返回空串。"""
+        raise NotImplementedError
+
+    def _degrade(self, error: ModelResponseError) -> bool:
+        """服务端不接受某个参数时的降级钩子。
+
+        返回 True 表示已经改掉某个参数、可以再试一次；返回 False 表示照原样报错。
+        """
+        return False
 
     def stream(self, instruction: str, image: bytes | None = None) -> Iterator[str]:
         """逐块产出模型回复。
@@ -124,17 +161,35 @@ class _StreamingClient:
         if not self._api_key:
             raise MissingApiKey("尚未配置 API Key")
         timeout_retried = False
+        empty_retried = False
         for attempt in range(1, self._attempts + 1):
             produced = False
+            has_text = False
             try:
                 for chunk in self._stream_once(instruction, image):
                     produced = True
+                    if chunk.strip():
+                        has_text = True
                     yield chunk
-                return
+                if has_text:
+                    return
+                # 请求成功、却一个字都没吐。多半是模型的思考吃光了输出预算，
+                # 或服务端回了空壳。这种情况若空着返回，界面只会显示「识别完成」
+                # 加一个空白框，用户完全看不出出了什么事——所以重试一次；
+                # 仍然为空就明确报错，让界面给出手动重试的入口。
+                if empty_retried or attempt == self._attempts:
+                    raise ModelResponseError(EMPTY_RESULT_MESSAGE)
+                empty_retried = True
+                time.sleep(self._retry_delay)
             except ModelTimeout:
                 if produced or timeout_retried or attempt == self._attempts:
                     raise
                 timeout_retried = True
+                time.sleep(self._retry_delay)
+            except ModelResponseError as exc:
+                # 服务端可能不接受某个参数（如 thinking）：降级后再试一次。
+                if produced or attempt == self._attempts or not self._degrade(exc):
+                    raise
                 time.sleep(self._retry_delay)
             except (ModelNetworkError, ModelTruncated):
                 if produced or attempt == self._attempts:
@@ -148,14 +203,32 @@ class _StreamingClient:
         # 连接与首字用更短的超时兜住卡死的节点；首字到手后再放宽到完整超时，
         # 免得长回答被这个较短的期限误伤。
         opening_timeout = min(self._timeout, self._first_token_timeout)
+        started = time.perf_counter()
         try:
             with urllib.request.urlopen(request, timeout=opening_timeout) as response:
-                first = True
-                for chunk in self._parse_events(response):
-                    if first:
+                first_text = True
+                for event in self._parse_events(response):
+                    # 总时长闸只在「还没开始出字」时生效：一旦已经在吐字，
+                    # 就让它把话说完——慢总比半截加报错强。
+                    if (
+                        first_text
+                        and self._total_timeout
+                        and time.perf_counter() - started > self._total_timeout
+                    ):
+                        raise ModelTimeout(
+                            f"请求超时（超过 {self._total_timeout:.0f} 秒仍未开始输出）"
+                        )
+                    text = self._extract_text(event)
+                    if not text:
+                        continue
+                    if first_text:
+                        # 收到第一个**文字**才放宽 socket 超时。之前保持较短的期限，
+                        # 服务端「攒着不发」时能及早发现并换一条连接——实测坏节点会
+                        # 攒批 16~28 秒，而换到快节点后同样的请求 2 秒就完成。
+                        # 若一收到心跳就放宽，反而会放任坏节点一路拖到 80 秒。
                         self._relax_timeout(response)
-                        first = False
-                    yield chunk
+                        first_text = False
+                    yield text
         except TimeoutError as exc:
             raise ModelTimeout("请求超时") from exc
         except urllib.error.HTTPError as exc:
@@ -240,9 +313,8 @@ class OpenAICompatClient(_StreamingClient):
         encoded = base64.b64encode(image).decode("ascii")
         return f"data:{_image_media_type(image)};base64,{encoded}"
 
-    @staticmethod
-    def _parse_events(response) -> Iterator[str]:
-        """逐行解析 SSE。
+    def _parse_events(self, response) -> Iterator[dict]:
+        """逐行解析 SSE，产出每个事件。
 
         OpenAI 兼容协议以 `data: [DONE]` 收尾；没见到它就读到了 EOF，
         说明响应被干净地截断了（分块传输的异常截断会另外抛 IncompleteRead）。
@@ -258,13 +330,19 @@ class OpenAICompatClient(_StreamingClient):
                 event = json.loads(payload)
             except ValueError:
                 continue
-            for choice in event.get("choices", []):
-                content = choice.get("delta", {}).get("content")
-                if content:
-                    yield content
+            if isinstance(event, dict):
+                yield event
         raise ModelTruncated(
             "模型响应不完整（没收到结束标记），请检查接口地址与模型名是否正确"
         )
+
+    @staticmethod
+    def _extract_text(event: dict) -> str:
+        for choice in event.get("choices", []):
+            content = choice.get("delta", {}).get("content")
+            if content:
+                return content
+        return ""
 
 
 class AnthropicClient(_StreamingClient):
@@ -273,7 +351,26 @@ class AnthropicClient(_StreamingClient):
     MiniMax 等厂商除 OpenAI 兼容端点外还提供 Anthropic 兼容端点（地址里带
     `anthropic`）。那套地址不能拼 `/chat/completions`——本类按 Anthropic 的
     消息格式发请求：图片走 base64 source，回答的增量从 `text_delta` 事件里取。
+
+    还会带上 `thinking` 预算。这类模型强制 adaptive thinking 且关不掉，思考
+    本身要花好几秒；对「截图取字」这种简单任务纯属浪费，给个小预算能让模型
+    几乎不思考。若端点不认这个参数，会自动去掉它重试。
     """
+
+    def __init__(self, *args, thinking_budget: int = DEFAULT_THINKING_BUDGET, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._thinking_budget = max(0, thinking_budget)
+        self._thinking_supported = self._base_url not in _UNSUPPORTED_THINKING
+
+    def _degrade(self, error: ModelResponseError) -> bool:
+        """端点不认 thinking 参数时去掉它，并记住这个地址。"""
+        if not (self._thinking_supported and self._thinking_budget):
+            return False
+        if "thinking" not in str(error).lower():
+            return False
+        self._thinking_supported = False
+        _UNSUPPORTED_THINKING.add(self._base_url)
+        return True
 
     def _build_request(
         self, instruction: str, image: bytes | None
@@ -297,6 +394,11 @@ class AnthropicClient(_StreamingClient):
             "stream": True,
             "messages": [{"role": "user", "content": blocks}],
         }
+        if self._thinking_supported and self._thinking_budget:
+            body["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": self._thinking_budget,
+            }
         return urllib.request.Request(
             anthropic_messages_url(self._base_url),
             data=json.dumps(body).encode("utf-8"),
@@ -314,12 +416,10 @@ class AnthropicClient(_StreamingClient):
             method="POST",
         )
 
-    @staticmethod
-    def _parse_events(response) -> Iterator[str]:
-        """逐行解析 Anthropic 的 SSE。
+    def _parse_events(self, response) -> Iterator[dict]:
+        """逐行解析 Anthropic 的 SSE，产出每个事件。
 
-        这套协议以 `message_stop` 事件收尾，没有 OpenAI 那样的 `data: [DONE]`；
-        模型的思考过程走 `thinking_delta`，不算回答，只取 `text_delta`。
+        这套协议以 `message_stop` 事件收尾，没有 OpenAI 那样的 `data: [DONE]`。
         """
         for raw_line in response:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -332,6 +432,8 @@ class AnthropicClient(_StreamingClient):
                 event = json.loads(payload)
             except ValueError:
                 continue
+            if not isinstance(event, dict):
+                continue
             kind = event.get("type")
             if kind == "message_stop":
                 return
@@ -340,17 +442,20 @@ class AnthropicClient(_StreamingClient):
                 raise ModelResponseError(
                     f"模型服务返回错误：{message}" if message else "模型服务返回错误"
                 )
-            if kind != "content_block_delta":
-                continue
-            delta = event.get("delta") or {}
-            if delta.get("type") != "text_delta":
-                continue
-            text = delta.get("text")
-            if text:
-                yield text
+            yield event
         raise ModelTruncated(
             "模型响应不完整（没收到结束标记），请检查接口地址与模型名是否正确"
         )
+
+    @staticmethod
+    def _extract_text(event: dict) -> str:
+        """只取正式回答；模型的思考过程（thinking_delta）不算回答。"""
+        if event.get("type") != "content_block_delta":
+            return ""
+        delta = event.get("delta") or {}
+        if delta.get("type") != "text_delta":
+            return ""
+        return delta.get("text") or ""
 
 
 def detect_protocol(base_url: str) -> str:
@@ -395,6 +500,7 @@ def build_client(
     attempts: int = DEFAULT_ATTEMPTS,
     retry_delay: float = DEFAULT_RETRY_DELAY,
     first_token_timeout: float = DEFAULT_FIRST_TOKEN_TIMEOUT,
+    total_timeout: float = DEFAULT_TOTAL_TIMEOUT,
 ) -> ModelClient:
     """按接口地址挑一个合适的客户端。
 
@@ -410,6 +516,7 @@ def build_client(
         "attempts": attempts,
         "retry_delay": retry_delay,
         "first_token_timeout": first_token_timeout,
+        "total_timeout": total_timeout,
     }
     if detect_protocol(base_url) == PROTOCOL_ANTHROPIC:
         return AnthropicClient(**options)
