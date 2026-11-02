@@ -48,6 +48,7 @@ Status: ready-for-agent
 - `SettingsStore` —— 负责**设置**的读写。配置文件为 JSON，位置在用户 AppData 下的应用目录；字段：模型接口地址、API Key、模型名、热键、是否开机自启。缺失文件或字段用默认值兜底，损坏文件不崩溃、回落到默认值。
 - `ModelClient`（接口）—— 与模型交互的唯一抽象：输入「图片字节 + 指令」，输出文字流（增量片段）。
 - `OpenAICompatClient`（`ModelClient` 的实现）—— 通过 OpenAI 兼容的 `chat/completions` 接口，以 `stream: true` 流式取回，图片以 base64 的 data URL 放进消息内容里。
+- `AnthropicClient`（`ModelClient` 的另一实现）—— 通过 Anthropic 兼容的 `v1/messages` 接口流式取回，图片以 base64 source 放进消息内容里。两者由 `build_client()` 按接口地址自动选型，设置里的「测试连接」与实际识别走同一条选型路径。
 - `PromptBuilder` —— 生成各场景的指令：识别指令要求逐字提取图中全部文字、保留换行、除文字外不加任何解释；四个**动作**各有一条指令（翻译成中文、总结、表格转换、由用户指令拼装的自定义提问）。
 - `AppController` —— 行为中枢，不依赖 Qt：`识别(图片字节) → 文本`、`执行动作(动作, 文本) → 流`，并维护本次运行的**历史**（有上限，如最近 20 条）。
 - `CaptureOverlay`（Qt）—— 全屏半透明遮罩 + 拖框选区；松开即产出截图字节；`Esc` 取消。
@@ -60,7 +61,7 @@ Status: ready-for-agent
 
 - 识别与动作都走同一条「图片（可选）+ 指令 → 文字流」的路径：识别带图片，动作只带文本。
 - `ModelClient` 的错误对控制器暴露为可区分的失败（缺 Key、网络错误、模型报错），而不是笼统异常。
-- 流式协议：`OpenAICompatClient` 解析 SSE 的 `data:` 行，逐块产出增量文本，遇到结束标记停止。
+- 流式协议：客户端解析 SSE 的 `data:` 行，逐块产出增量文本，遇到结束标记停止。OpenAI 兼容协议以 `data: [DONE]` 收尾，Anthropic 兼容协议以 `message_stop` 事件收尾，且模型的思考过程（`thinking_delta`）不算回答。
 - **模型**只有一个，识别与所有动作共用它；需支持图片输入（见 `docs/adr/0001-用多模态大模型替代传统-ocr.md`）。
 
 **交互细节**

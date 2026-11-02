@@ -2,7 +2,7 @@
 
 > 按热键框选屏幕 → 多模态大模型识别文字 → 就地翻译、总结、表格转换、自定义提问。
 
-一个 Windows 上的个人自用工具。它不走传统 OCR，而是把**截图**直接交给一个多模态大模型（OpenAI 兼容接口）识别出**文本**，再对这段文本做后续处理。因此它不打包本地模型，一份依赖都不多背；代价是识别必须联网、按 token 计费。
+一个 Windows 上的个人自用工具。它不走传统 OCR，而是把**截图**直接交给一个多模态大模型（OpenAI 兼容或 Anthropic 兼容接口）识别出**文本**，再对这段文本做后续处理。因此它不打包本地模型，一份依赖都不多背；代价是识别必须联网、按 token 计费。
 
 ## 功能
 
@@ -24,7 +24,9 @@
 ## 使用
 
 1. 打开**设置**，填好**模型**信息，再点「测试连接」确认能通：
-   - **接口地址**：OpenAI 兼容的 base URL（例如 `https://你的服务/v1`）
+   - **接口地址**：模型服务的 base URL。程序按地址自动选协议——地址里带 `anthropic` 就按 Anthropic 兼容协议发（`/v1/messages`），否则按 OpenAI 兼容协议发（`/chat/completions`）。设置窗口会实时显示**实际请求的 URL**，填错一层就能一眼看出来。
+     - OpenAI 兼容：`https://api.minimax.cn/v1`
+     - Anthropic 兼容：`https://api.minimax.cn/anthropic`
    - **API Key**
    - **模型名**：需要具备视觉 / 图片输入能力
 2. 按热键 `Ctrl+Alt+O`，拖框选中要识别的区域。
@@ -38,7 +40,7 @@
 
 | 字段 | 说明 | 默认 |
 | --- | --- | --- |
-| `base_url` | 模型接口地址（OpenAI 兼容） | `https://api.openai.com/v1` |
+| `base_url` | 模型接口地址（OpenAI 兼容或 Anthropic 兼容，按地址自动选协议） | `https://api.openai.com/v1` |
 | `api_key_enc` | API Key（Windows DPAPI 加密后的密文；请在设置窗口填写，不要手改） | 空 |
 | `model` | 模型名 | 空 |
 | `hotkey` | 全局热键 | `Ctrl+Alt+O` |
@@ -70,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 python -m pytest
 ```
 
-覆盖设置读写、指令构造、控制器、OpenAI 兼容客户端（用本地假 HTTP 服务，不起真实网络）、热键解析、截图裁剪换算、单实例等。Qt 界面不在自动化测试范围内。
+覆盖设置读写、指令构造、控制器、模型客户端（OpenAI 兼容与 Anthropic 兼容两种协议，用本地假 HTTP 服务，不起真实网络）、协议选型、热键解析、截图裁剪换算、单实例等。Qt 界面不在自动化测试范围内。
 
 ## 项目结构
 
@@ -79,7 +81,7 @@ ocr_tool/
   main.py            入口：QApplication、单实例、托盘
   tray.py            托盘菜单、热键触发、结果窗口生命周期
   controller.py      行为中枢：识别 / 动作（不依赖 Qt）
-  model_client.py    OpenAI 兼容客户端（SSE 流式、失败分类、重试）
+  model_client.py    模型客户端（OpenAI / Anthropic 两种协议，SSE 流式、失败分类、重试）
   prompt_builder.py  识别与各动作的指令
   capture.py         整屏抓图与选区裁剪（逻辑坐标 → 设备像素）
   overlay.py         全屏框选遮罩

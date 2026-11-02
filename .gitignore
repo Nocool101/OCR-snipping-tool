@@ -8,3 +8,5 @@ dist/
 *.spec
 !packaging/*.spec
 .pytest_cache/
+发布版/
+问题.txt

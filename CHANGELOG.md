@@ -2,6 +2,23 @@
 
 本文件记录 screenshot-ocr 的版本变更。
 
+## v1.0.0 — 2026-11-02
+
+### 新增
+
+- **支持 Anthropic 兼容接口**：原先只认 OpenAI 兼容的 `chat/completions`，把 MiniMax 等厂商的 Anthropic 兼容地址（如 `https://api.minimax.cn/anthropic`）填进设置会直接 404。现在按接口地址自动选协议——地址里带 `anthropic` 就走 Anthropic Messages 协议（`/v1/messages`），否则仍走 OpenAI 兼容协议（`/chat/completions`）。
+- **设置窗口显示实际请求的 URL**：接口地址一改就实时显示这次会打到哪个端点、用哪套协议，填错一层能一眼看出来，不用等「测试连接」报错。
+
+### 变更
+
+- `model_client.py` 抽出共用的流式骨架（重试、超时分级、失败分类），两种协议各自只实现「请求怎么拼」和「响应怎么拆」两处。
+- HTTP 404 的报错补上引导：提示接口地址该填到哪一层（OpenAI 兼容要填到 `/v1`，Anthropic 兼容地址里要带 `anthropic`）。
+
+### 兼容与升级
+
+- **旧配置无需改动**：原先填 OpenAI 兼容地址的用户照旧工作，未选协议时行为与旧版完全一致。
+- Anthropic 兼容协议下同时发送 `x-api-key` 与 `Authorization: Bearer` 两种鉴权头，以适配各家网关；模型的思考过程（`thinking_delta`）不会混进识别结果。
+
 ## v0.1.1 — 2026-09-24
 
 ### 新增

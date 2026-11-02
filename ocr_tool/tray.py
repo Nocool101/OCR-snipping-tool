@@ -10,7 +10,7 @@ from .controller import AppController
 from .history import History, Recognition
 from .hotkey_manager import HotkeyManager
 from .icon import app_icon
-from .model_client import OpenAICompatClient
+from .model_client import ModelClient, build_client
 from .overlay import CaptureOverlay
 from .qt_support import describe, to_png
 from .result_window import ResultWindow
@@ -176,9 +176,9 @@ class TrayApp:
         window.closed.connect(self._forget)
         return window
 
-    def _build_client(self) -> OpenAICompatClient:
+    def _build_client(self) -> ModelClient:
         settings = self._store.load()
-        return OpenAICompatClient(
+        return build_client(
             base_url=settings.base_url,
             api_key=settings.api_key,
             model=settings.model,

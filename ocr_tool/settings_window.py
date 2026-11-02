@@ -16,7 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from .hotkey import combination_from, is_valid, normalize
-from .model_client import OpenAICompatClient
+from .model_client import (
+    PROTOCOL_ANTHROPIC,
+    ModelClient,
+    build_client,
+    detect_protocol,
+    resolved_endpoint,
+)
 from .qt_support import describe, keep_alive, set_point_size
 from .settings import MAX_FONT_SIZE, MIN_FONT_SIZE, Settings
 
@@ -53,7 +59,7 @@ class _ConnectionTest(QThread):
     succeeded = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, client: OpenAICompatClient):
+    def __init__(self, client: ModelClient):
         super().__init__()
         self._client = client
 
@@ -83,6 +89,10 @@ class SettingsWindow(QDialog):
         self._thread: _ConnectionTest | None = None
 
         self._base_url = QLineEdit(settings.base_url)
+        self._base_url.setPlaceholderText(
+            "OpenAI 兼容：https://api.minimax.cn/v1"
+            "；Anthropic 兼容：https://api.minimax.cn/anthropic"
+        )
         self._api_key = QLineEdit(settings.api_key)
         self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._model = QLineEdit(settings.model)
@@ -102,8 +112,15 @@ class SettingsWindow(QDialog):
         self._font_size.valueChanged.connect(self._on_font_size_changed)
         self._on_font_size_changed(self._font_size.value())
 
+        self._endpoint_hint = QLabel("")
+        self._endpoint_hint.setWordWrap(True)
+        self._endpoint_hint.setStyleSheet("color: #666666;")
+        self._base_url.textChanged.connect(self._update_endpoint_hint)
+        self._update_endpoint_hint(self._base_url.text())
+
         form = QFormLayout()
         form.addRow("接口地址", self._base_url)
+        form.addRow("实际请求", self._endpoint_hint)
         form.addRow("API Key", self._api_key)
         form.addRow("模型名", self._model)
         form.addRow("热键", self._hotkey)
@@ -149,8 +166,25 @@ class SettingsWindow(QDialog):
         set_point_size(self._preview, size)
         self.font_size_changed.emit(size)
 
+    def _update_endpoint_hint(self, text: str) -> None:
+        """按当前地址告诉用户「会打到哪个 URL、用哪套协议」。
+
+        两套协议的端点不同，地址填错一层就是 404；把实际请求显示出来，
+        用户在按下「测试连接」之前就能看出自己填的是哪一层。
+        """
+        base = text.strip()
+        if not base:
+            self._endpoint_hint.setText("请填模型服务的接口地址。")
+            return
+        protocol = (
+            "Anthropic 兼容协议"
+            if detect_protocol(base) == PROTOCOL_ANTHROPIC
+            else "OpenAI 兼容协议"
+        )
+        self._endpoint_hint.setText(f"{protocol}：POST {resolved_endpoint(base)}")
+
     def _test_connection(self) -> None:
-        client = OpenAICompatClient(
+        client = build_client(
             base_url=self._base_url.text().strip(),
             api_key=self._api_key.text().strip(),
             model=self._model.text().strip(),
