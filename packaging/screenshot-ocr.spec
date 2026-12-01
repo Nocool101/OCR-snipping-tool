@@ -5,10 +5,63 @@
     python -m PyInstaller --noconfirm --clean packaging/screenshot-ocr.spec
 """
 
+import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH).parent
 ICON = ROOT / "assets" / "app.ico"
+
+# 版本号只有一处来源：ocr_tool/__init__.py 里的 __version__。
+sys.path.insert(0, str(ROOT))
+from ocr_tool import __version__  # noqa: E402
+
+from PyInstaller.utils.win32.versioninfo import (  # noqa: E402
+    FixedFileInfo,
+    StringFileInfo,
+    StringStruct,
+    StringTable,
+    VarFileInfo,
+    VarStruct,
+    VSVersionInfo,
+)
+
+
+def _win_version(version: str) -> VSVersionInfo:
+    """把 __version__ 变成 Windows 文件属性里的版本信息。"""
+    numbers = [int(part) for part in version.split(".")]
+    numbers += [0] * (4 - len(numbers))
+    parts = tuple(numbers[:4])
+    return VSVersionInfo(
+        ffi=FixedFileInfo(
+            filevers=parts,
+            prodvers=parts,
+            mask=0x3F,
+            flags=0x0,
+            OS=0x40004,
+            fileType=0x1,
+            subtype=0x0,
+            date=(0, 0),
+        ),
+        kids=[
+            StringFileInfo(
+                [
+                    StringTable(
+                        "080404b0",
+                        [
+                            StringStruct("CompanyName", "screenshot-ocr"),
+                            StringStruct("FileDescription", "截图识别"),
+                            StringStruct("FileVersion", version),
+                            StringStruct("InternalName", "screenshot-ocr"),
+                            StringStruct("OriginalFilename", "screenshot-ocr.exe"),
+                            StringStruct("ProductName", "截图识别"),
+                            StringStruct("ProductVersion", version),
+                        ],
+                    )
+                ]
+            ),
+            VarFileInfo([VarStruct("Translation", [2052, 1200])]),
+        ],
+    )
 
 a = Analysis(
     [str(ROOT / "launcher.pyw")],
@@ -45,4 +98,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=str(ICON),
+    version=_win_version(__version__),
 )

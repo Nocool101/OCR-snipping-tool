@@ -2,7 +2,7 @@
 
 本文件记录 screenshot-ocr 的版本变更。
 
-## v1.0.2 — 2026-12-01
+## v1.0.3 — 2026-12-01
 
 ### 新增
 
@@ -17,6 +17,7 @@
 
 - 实测环境：火山方舟 Agent Plan，1100×700 周报截图，每模型 3 轮。关思考后首字/总耗时：`doubao-seed-2.0-mini` 0.76–1.0s / 2.0–2.9s；`doubao-seed-2.1-lite` 1.06–1.62s / 2.4–3.4s；`kimi-k2.8-preview` 1.5–1.7s / 3.8–4.7s；`deepseek-v4.1-flash` 1.0–1.1s / 2.2–2.6s。对照组：`doubao-seed-2.1-lite` 不关思考 17–54s，`ark-code-latest`（Auto）12–39s。
 - 关思考不影响识别内容：4 类截图（周报、深色代码页、密集小字表格、中日俄英混排）逐一比对原文，文字全部正确，差异只在表格用制表符还是 Markdown 管道、中文标点是全角还是半角。
+- 发布包仍是单文件 `screenshot-ocr.exe`，配置沿用 `%APPDATA%\screenshot-ocr\settings.json`；已加密保存的 API Key 不受影响。升级时先退出托盘里的旧实例再启动新的，否则内存里仍是旧代码。
 
 ## v1.0.1 — 2026-11-02
 
