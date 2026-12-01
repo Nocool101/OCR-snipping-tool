@@ -19,6 +19,13 @@ def test_recognition_instruction_forbids_added_commentary():
     assert "不要添加任何解释" in RECOGNIZE_INSTRUCTION
 
 
+def test_recognition_instruction_keeps_table_rows_on_one_line():
+    """表格要按行输出：关掉思考后模型容易把一行的格子拆成多行。"""
+    assert "表格" in RECOGNIZE_INSTRUCTION
+    assert "制表符" in RECOGNIZE_INSTRUCTION
+    assert "不要把一行拆成多行" in RECOGNIZE_INSTRUCTION
+
+
 def test_translate_instruction_asks_for_chinese_and_carries_the_text():
     instruction = translate_instruction("Hello world")
 

@@ -29,6 +29,8 @@ class _FakeModelServer(BaseHTTPRequestHandler):
     stall_before_first_line = 0.0
     stall_every_request = False
     stall_after_first_line = 0.0
+    reject_thinking = False
+    bodies = []
 
     def do_POST(self):
         type(self).requests += 1
@@ -41,6 +43,22 @@ class _FakeModelServer(BaseHTTPRequestHandler):
             "session": self.headers.get("x-opencode-session"),
             "body": json.loads(raw.decode("utf-8")),
         }
+        type(self).bodies.append(type(self).received["body"])
+        if type(self).reject_thinking and "thinking" in type(self).received["body"]:
+            payload = json.dumps(
+                {
+                    "error": {
+                        "code": "InvalidParameter",
+                        "message": "thinking.type disabled is not supported by this model",
+                    }
+                }
+            ).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if type(self).fail_always or (
             type(self).fail_first and type(self).requests == 1
         ):
@@ -98,6 +116,8 @@ def fake_server():
     _FakeModelServer.stall_before_first_line = 0.0
     _FakeModelServer.stall_every_request = False
     _FakeModelServer.stall_after_first_line = 0.0
+    _FakeModelServer.reject_thinking = False
+    _FakeModelServer.bodies = []
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeModelServer)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -240,6 +260,90 @@ def test_sends_image_as_base64_data_url(base_url):
     assert parts[0] == {"type": "text", "text": "识别这张图"}
     assert parts[1]["type"] == "image_url"
     assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_sends_thinking_disabled_by_default(base_url):
+    """默认就要关掉思考：不关时模型先想十几秒才出第一个字。"""
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"content":"x"}}]}',
+        "data: [DONE]",
+    ]
+    client = OpenAICompatClient(base_url=base_url, api_key="sk", model="m")
+
+    list(client.stream("提取文字"))
+
+    assert _FakeModelServer.received["body"]["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_can_be_switched_off(base_url):
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"content":"x"}}]}',
+        "data: [DONE]",
+    ]
+    client = OpenAICompatClient(
+        base_url=base_url, api_key="sk", model="m", disable_thinking=False
+    )
+
+    list(client.stream("提取文字"))
+
+    assert "thinking" not in _FakeModelServer.received["body"]
+
+
+def test_degrades_and_retries_when_the_model_rejects_thinking(base_url):
+    """模型不认 thinking（如 glm-5.3-flash）时，去掉它再试一次，而不是报错。"""
+    _FakeModelServer.reject_thinking = True
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        "data: [DONE]",
+    ]
+    client = OpenAICompatClient(
+        base_url=base_url, api_key="sk", model="m", attempts=3, retry_delay=0.01
+    )
+
+    assert list(client.stream("提取文字")) == ["好"]
+    assert _FakeModelServer.requests == 2, "应先降级重试一次"
+    assert "thinking" not in _FakeModelServer.bodies[-1], "重试时不该再带 thinking"
+
+
+def test_a_rejected_thinking_parameter_is_remembered(base_url):
+    """降级一次后，同一「地址 + 模型」就不再带 thinking，不必每次先吃一发 400。"""
+    _FakeModelServer.reject_thinking = True
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        "data: [DONE]",
+    ]
+    list(
+        OpenAICompatClient(
+            base_url=base_url, api_key="sk", model="m", attempts=2, retry_delay=0.01
+        ).stream("提取文字")
+    )
+
+    before = _FakeModelServer.requests
+    fresh = OpenAICompatClient(base_url=base_url, api_key="sk", model="m")
+    list(fresh.stream("提取文字"))
+
+    assert _FakeModelServer.requests == before + 1, "记住之后应一次就通"
+    assert "thinking" not in _FakeModelServer.received["body"]
+
+
+def test_thinking_is_remembered_per_model_not_per_endpoint(base_url):
+    """同一地址下换一个模型仍应带 thinking——支持与否是按模型区分的。"""
+    _FakeModelServer.reject_thinking = True
+    _FakeModelServer.sse_lines = [
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        "data: [DONE]",
+    ]
+    list(
+        OpenAICompatClient(
+            base_url=base_url, api_key="sk", model="glm-like", attempts=2, retry_delay=0.01
+        ).stream("提取文字")
+    )
+
+    _FakeModelServer.reject_thinking = False
+    other = OpenAICompatClient(base_url=base_url, api_key="sk", model="doubao-like")
+    list(other.stream("提取文字"))
+
+    assert _FakeModelServer.received["body"]["thinking"] == {"type": "disabled"}
 
 
 def test_jpeg_image_is_labelled_as_jpeg(base_url):

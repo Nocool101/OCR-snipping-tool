@@ -10,3 +10,8 @@ dist/
 .pytest_cache/
 发布版/
 问题.txt
+
+# 本地测速补丁：临时脚本、测试图与结果，不进版本库
+.scratch/speed-test/
+# 里面是模型地址与明文 API Key，绝不入库
+模型信息.txt

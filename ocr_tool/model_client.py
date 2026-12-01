@@ -42,6 +42,16 @@ EMPTY_RESULT_MESSAGE = "模型返回了空内容，没有输出任何文字，�
 # 免得每次请求都先吃一发 400 再降级重试。
 _UNSUPPORTED_THINKING: set[str] = set()
 
+# OpenAI 兼容协议下的「关思考」参数：thinking = {"type": "disabled"}。豆包、
+# GLM、DeepSeek 等国内厂商都按火山方舟这套写法。不关时模型先思考再回答，实测
+# 识别一张普通截图，首字要多等 10~30 秒——有的模型思考量能到 5000 tokens。
+# 同一地址下不同模型的支持情况并不一样（glm-5.3-flash 会直接 400），所以这类
+# 记忆按「地址 + 模型名」记，而不是只按地址。
+_UNSUPPORTED_THINKING_MODELS: set[str] = set()
+
+# 关思考的请求体片段。思考与回答共用输出预算，关掉既快又省额度。
+_DISABLE_THINKING_BODY = {"type": "disabled"}
+
 PROTOCOL_OPENAI = "openai"
 PROTOCOL_ANTHROPIC = "anthropic"
 
@@ -80,6 +90,34 @@ def _image_media_type(image: bytes) -> str:
     if image.startswith(b"GIF87a") or image.startswith(b"GIF89a"):
         return "image/gif"
     return "image/png"
+
+
+def _thinking_key(base_url: str, model: str) -> str:
+    """按「地址 + 模型名」记「不认 thinking 参数」这一事实。"""
+    return f"{base_url}#{model}"
+
+
+def _mentions_unsupported_thinking(message: str) -> bool:
+    """错误信息是不是「不认 thinking 参数」。
+
+    各家措辞不同：火山写「thinking.type disabled is not supported by this
+    model」，OpenAI 写「Unrecognized request argument supplied: thinking」。
+    只有既提到 thinking、又带「不认」类字样时才算，免得把别的错误误判成参数问题。
+    """
+    lowered = message.lower()
+    if "thinking" not in lowered:
+        return False
+    return any(
+        word in lowered
+        for word in (
+            "not supported",
+            "unsupported",
+            "unrecognized",
+            "unknown",
+            "invalid",
+            "不支持",
+        )
+    )
 
 
 def _status_hint(code: int) -> str:
@@ -278,7 +316,29 @@ class OpenAICompatClient(_StreamingClient):
     """OpenAI 兼容协议：`{base_url}/chat/completions`。
 
     图片以 base64 的 data URL 放进消息内容里，文本增量取 `delta.content`。
+
+    请求默认带 `thinking = {"type": "disabled"}`：豆包、GLM、DeepSeek 这类模型
+    不关思考时会先想十几秒才出第一个字，而「截图取字」这种任务根本不需要思考。
+    有的模型（如 glm-5.3-flash）不认这个参数，会自动去掉再试一次，并记住这个
+    「地址 + 模型名」，之后直接不带它发。
     """
+
+    def __init__(self, *args, disable_thinking: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)
+        remembered = _thinking_key(
+            self._base_url, self._model
+        ) in _UNSUPPORTED_THINKING_MODELS
+        self._thinking_supported = disable_thinking and not remembered
+
+    def _degrade(self, error: ModelResponseError) -> bool:
+        """模型不认 thinking 参数时去掉它，并记住这个组合。"""
+        if not self._thinking_supported:
+            return False
+        if not _mentions_unsupported_thinking(str(error)):
+            return False
+        self._thinking_supported = False
+        _UNSUPPORTED_THINKING_MODELS.add(_thinking_key(self._base_url, self._model))
+        return True
 
     def _build_request(
         self, instruction: str, image: bytes | None
@@ -295,6 +355,8 @@ class OpenAICompatClient(_StreamingClient):
             "stream": True,
             "messages": [{"role": "user", "content": content}],
         }
+        if self._thinking_supported:
+            body["thinking"] = dict(_DISABLE_THINKING_BODY)
         return urllib.request.Request(
             f"{self._base_url}/chat/completions",
             data=json.dumps(body).encode("utf-8"),
@@ -501,6 +563,7 @@ def build_client(
     retry_delay: float = DEFAULT_RETRY_DELAY,
     first_token_timeout: float = DEFAULT_FIRST_TOKEN_TIMEOUT,
     total_timeout: float = DEFAULT_TOTAL_TIMEOUT,
+    disable_thinking: bool = True,
 ) -> ModelClient:
     """按接口地址挑一个合适的客户端。
 
@@ -520,4 +583,6 @@ def build_client(
     }
     if detect_protocol(base_url) == PROTOCOL_ANTHROPIC:
         return AnthropicClient(**options)
-    return OpenAICompatClient(**options)
+    # disable_thinking 只给 OpenAI 兼容客户端：Anthropic 那套用的是思考预算，
+    # 由 AnthropicClient 自己的 thinking_budget 管。
+    return OpenAICompatClient(**options, disable_thinking=disable_thinking)
